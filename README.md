@@ -5,8 +5,7 @@ Binary inventory framework for firmware analysis. Index ELF binaries, map depend
 ## Install
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
+uv sync
 ```
 
 ## Quick Start
