@@ -1,0 +1,4 @@
+interface:
+  display_name: "binventory"
+  short_description: "Use binventory for firmware binary inventory and cross-binary analysis"
+  default_prompt: "Use $binventory to query cross-binary dependencies, imports, exports, and attack surfaces across firmware filesystems."

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Optional
@@ -620,6 +622,69 @@ def impact(ctx, library_path, as_json):
                     click.echo(f"    {lib}")
                 if len(other) > 20:
                     click.echo(f"    ... and {len(other) - 20} more")
+
+
+# ---------------------------------------------------------------------------
+# Skill management
+# ---------------------------------------------------------------------------
+
+
+def _repo_root() -> Path:
+    """Get the binventory repository root."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _skill_source_dir() -> Path:
+    return _repo_root() / "skills" / "binventory"
+
+
+def _claude_skills_dir() -> Path:
+    claude_home = os.environ.get("CLAUDE_HOME", str(Path.home() / ".claude"))
+    return Path(claude_home) / "skills"
+
+
+def _skill_install_dir() -> Path:
+    return _claude_skills_dir() / "binventory"
+
+
+@main.group()
+def skill():
+    """Manage the Claude Code skill."""
+    pass
+
+
+@skill.command("install")
+@click.option("--dest", type=click.Path(), default=None, help="Custom install destination")
+@click.option("--mode", type=click.Choice(["symlink", "copy"]), default="symlink", help="Install mode")
+@click.option("--force", is_flag=True, help="Overwrite existing installation")
+def skill_install(dest, mode, force):
+    """Install the binventory skill into Claude Code."""
+    source = _skill_source_dir()
+    target = Path(dest) if dest else _skill_install_dir()
+
+    if not source.exists():
+        click.echo(f"Error: skill source not found at {source}", err=True)
+        raise SystemExit(1)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if target.exists() or target.is_symlink():
+        if not force:
+            click.echo(f"Error: {target} already exists. Use --force to overwrite.", err=True)
+            raise SystemExit(1)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        else:
+            shutil.rmtree(target)
+
+    if mode == "copy":
+        shutil.copytree(source, target)
+    else:
+        os.symlink(source, target, target_is_directory=True)
+
+    click.echo(f"Installed binventory skill ({mode})")
+    click.echo(f"  Source:      {source}")
+    click.echo(f"  Destination: {target}")
 
 
 # ---------------------------------------------------------------------------
