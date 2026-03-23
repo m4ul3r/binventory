@@ -102,7 +102,7 @@ PYTHONPATH=/opt/binaryninja/python binventory analyze --workers 4
 binventory analyze --resume  # pick up where you left off
 ```
 
-Generated `.bndb` files mirror the rootfs layout under `bndbs/`.
+Generated `.bndb` files mirror the rootfs layout under `bndbs/`. Pairs well with [bn](https://github.com/banteg/bn) for deep per-binary analysis on the generated artifacts.
 
 ## Dependencies
 
