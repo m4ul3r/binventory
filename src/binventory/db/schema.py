@@ -1,6 +1,7 @@
 """SQLite schema definitions for the cross-binary index."""
 
-SCHEMA_VERSION = 1
+# v1: base inventory tables. v2: activation/reachability tier (Phase 1.5).
+SCHEMA_VERSION = 2
 
 CREATE_TABLES = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -92,14 +93,84 @@ CREATE INDEX IF NOT EXISTS idx_symbol_demangled ON symbol(demangled) WHERE deman
 """
 
 
+# ---------------------------------------------------------------------------
+# v2 — Activation / reachability tier (Phase 1.5)
+#
+# A graph orthogonal to DT_NEEDED: what actually runs, as whom, triggered by what.
+# Populated by pluggable per-mechanism providers (systemd, dbus, ...); see
+# binventory.activation. exec_binary_id is the join key back to the inventory.
+# ---------------------------------------------------------------------------
+
+ACTIVATION_TABLES = """
+CREATE TABLE IF NOT EXISTS activation_node (
+    id             INTEGER PRIMARY KEY,
+    firmware_id    INTEGER NOT NULL REFERENCES firmware(id),
+    key            TEXT NOT NULL,            -- provider-stable, cross-provider name
+    kind           TEXT NOT NULL,            -- service|socket|dbus|target|device|timer|launch_entry
+    provider       TEXT NOT NULL,            -- which provider emitted this
+    name           TEXT,
+    source_file    TEXT,                     -- rootfs-relative file it came from
+    exec_raw       TEXT,                     -- raw ExecStart / command string
+    exec_path      TEXT,                     -- argv[0], rootfs-relative
+    exec_binary_id INTEGER REFERENCES binary(id),   -- JOIN KEY back to inventory
+    trigger        TEXT NOT NULL DEFAULT 'unknown',
+    enabled        INTEGER,                  -- 1/0/NULL
+    confidence     REAL NOT NULL DEFAULT 1.0,
+    run_user       TEXT,
+    run_uid        INTEGER,
+    run_gid        INTEGER,
+    run_caps       TEXT,
+    run_selinux    TEXT,
+    run_cgroup     TEXT,
+    extra          TEXT                      -- provider-specific JSON
+);
+
+CREATE TABLE IF NOT EXISTS activation_edge (
+    id            INTEGER PRIMARY KEY,
+    firmware_id   INTEGER NOT NULL REFERENCES firmware(id),
+    src_node_id   INTEGER NOT NULL REFERENCES activation_node(id),
+    dst_node_id   INTEGER REFERENCES activation_node(id),
+    relation      TEXT NOT NULL,             -- activates|wants|requires|after|before|references
+    trigger       TEXT NOT NULL DEFAULT 'unknown',
+    confidence    REAL NOT NULL DEFAULT 1.0,
+    provider      TEXT
+);
+"""
+
+ACTIVATION_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_act_node_fw ON activation_node(firmware_id);
+CREATE INDEX IF NOT EXISTS idx_act_node_bin ON activation_node(exec_binary_id);
+CREATE INDEX IF NOT EXISTS idx_act_node_trigger ON activation_node(firmware_id, trigger);
+CREATE INDEX IF NOT EXISTS idx_act_edge_src ON activation_edge(src_node_id);
+CREATE INDEX IF NOT EXISTS idx_act_edge_dst ON activation_edge(dst_node_id);
+"""
+
+# version -> migration script applied when an existing DB is below that version.
+MIGRATIONS = {
+    2: ACTIVATION_TABLES + ACTIVATION_INDEXES,
+}
+
+
 def init_schema(conn) -> None:
-    """Create all tables and indexes. Safe to call multiple times."""
+    """Create base tables/indexes, then apply any pending migrations.
+
+    Idempotent and forward-only. ``schema_version`` records every applied version;
+    the current version is ``MAX(version)``. A fresh DB is seeded at v1 (the base
+    tables) and then migrated up to ``SCHEMA_VERSION``.
+    """
     conn.executescript(CREATE_TABLES)
     conn.executescript(CREATE_INDEXES)
-    # Set schema version if not present
-    cur = conn.execute("SELECT COUNT(*) FROM schema_version")
-    if cur.fetchone()[0] == 0:
-        conn.execute(
-            "INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,)
-        )
+
+    current = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version"
+    ).fetchone()[0]
+    if current == 0:
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)")
+        current = 1
+
+    for version in sorted(MIGRATIONS):
+        if version > current:
+            conn.executescript(MIGRATIONS[version])
+            conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
+
     conn.commit()

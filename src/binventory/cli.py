@@ -625,6 +625,146 @@ def impact(ctx, library_path, as_json):
 
 
 # ---------------------------------------------------------------------------
+# Activation / reachability (Phase 1.5)
+# ---------------------------------------------------------------------------
+
+
+@main.group()
+def activation():
+    """Activation/reachability graph: what runs, as whom, triggered by what."""
+    pass
+
+
+@activation.command("build")
+@click.pass_context
+def activation_build(ctx):
+    """(Re)parse init systems (systemd, dbus, ...) into the activation graph."""
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+
+    from .db.connection import connect
+    from .activation.orchestrator import build_activation
+
+    conn = connect(settings.db_path)
+    coverage = build_activation(conn, firmware_id, settings.rootfs)
+    conn.close()
+
+    for c in coverage:
+        mark = "+" if c.detected else "-"
+        click.echo(
+            f"[{mark}] {c.provider:16s} conf={c.confidence:.2f} "
+            f"nodes={c.nodes} edges={c.edges} files={c.files_parsed}"
+        )
+        for note in c.notes:
+            click.echo(f"      note: {note}")
+
+
+@activation.command("coverage")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.pass_context
+def activation_coverage(ctx, as_json):
+    """How many executables have a known launch path — and the orphans that don't."""
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+
+    from .db.connection import connect
+    from .activation import store
+
+    conn = connect(settings.db_path, readonly=True)
+    reachable_rows = store.reachable_nodes(conn, firmware_id)
+    orphans = store.orphan_executables(conn, firmware_id)
+    conn.close()
+
+    service_like = [r["path"] for r in orphans if r["service_like"]]
+    data = {
+        "reachable_nodes": len(reachable_rows),
+        "orphan_programs": len(orphans),
+        "service_like_orphans": service_like,
+        "orphans": [r["path"] for r in orphans],
+    }
+    if as_json:
+        click.echo(json.dumps(data, indent=2))
+    else:
+        click.echo(f"Reachable activation nodes: {len(reachable_rows)}")
+        click.echo(
+            f"Orphan programs (no known launch path): {len(orphans)} "
+            f"({len(service_like)} look like services — launched by an unparsed mechanism)"
+        )
+        if service_like:
+            click.echo("\n  service-like orphans (audit / next-provider worklist):")
+            for p in service_like[:40]:
+                click.echo(f"    {p}")
+            if len(service_like) > 40:
+                click.echo(f"    ... and {len(service_like) - 40} more")
+
+
+@main.command()
+@click.argument("binary_path")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.pass_context
+def runs(ctx, binary_path, as_json):
+    """Show how a binary is launched: trigger, run-as, source unit."""
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+
+    from .db.connection import connect
+    from .activation import store
+
+    conn = connect(settings.db_path, readonly=True)
+    rows = store.activation_for_binary(conn, firmware_id, binary_path)
+    conn.close()
+
+    if as_json:
+        click.echo(json.dumps([dict(r) for r in rows], indent=2, default=str))
+        return
+    if not rows:
+        click.echo(f"{binary_path}: no known activation (orphan or unparsed mechanism)")
+        return
+    for r in rows:
+        click.echo(
+            f"{r['name']}  [{r['provider']}]  trigger={r['trigger']}  enabled={r['enabled']}"
+        )
+        if r["run_user"] or r["run_selinux"] or r["run_caps"]:
+            click.echo(
+                f"    run-as: user={r['run_user']} caps={r['run_caps']} selinux={r['run_selinux']}"
+            )
+        if r["source_file"]:
+            click.echo(f"    source: {r['source_file']}")
+        if r["exec_raw"]:
+            click.echo(f"    exec:   {r['exec_raw']}")
+
+
+@main.command()
+@click.option("--trigger", help="Filter by trigger (boot|socket|dbus|device|timer)")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.pass_context
+def reachable(ctx, trigger, as_json):
+    """List activation nodes reachable from boot/socket/dbus/device/timer."""
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+
+    from .db.connection import connect
+    from .activation import store
+
+    conn = connect(settings.db_path, readonly=True)
+    rows = store.reachable_nodes(conn, firmware_id)
+    conn.close()
+
+    if trigger:
+        rows = [r for r in rows if r["trigger"] == trigger]
+
+    if as_json:
+        click.echo(json.dumps([dict(r) for r in rows], indent=2, default=str))
+        return
+    for r in rows:
+        click.echo(
+            f"{r['trigger']:8s} {(r['name'] or ''):40s} "
+            f"user={r['run_user'] or '-'} {r['exec_path'] or ''}"
+        )
+    click.echo(f"\n{len(rows)} reachable nodes", err=True)
+
+
+# ---------------------------------------------------------------------------
 # Skill management
 # ---------------------------------------------------------------------------
 

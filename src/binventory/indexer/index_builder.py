@@ -147,6 +147,21 @@ def build_index(
         with transaction(conn) as txn:
             resolve_dependencies(txn, firmware_id, rootfs)
 
+        # --- Stage 6: Activation / reachability graph (Phase 1.5) ---
+        # Best-effort: a provider bug must never break the inventory index.
+        _print_status("Building activation graph...")
+        try:
+            from binventory.activation.orchestrator import build_activation
+
+            coverage = build_activation(conn, firmware_id, rootfs)
+            for c in coverage:
+                if c.detected:
+                    _print_status(
+                        f"  {c.provider}: {c.nodes} nodes, {c.edges} edges"
+                    )
+        except Exception as exc:  # noqa: BLE001 — never fatal
+            _print_status(f"  activation graph skipped: {exc}")
+
         _print_status("Indexing complete.")
 
     finally:

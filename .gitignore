@@ -7,3 +7,17 @@ build/
 .pytest_cache/
 test_analysis/
 .claude/
+
+# Engagement-specific activation providers (contain target binary names, RE
+# addresses, and firmware paths — keep local, never commit). Auto-discovered at
+# runtime by activation/providers/__init__.py if present.
+src/binventory/activation/providers/tagl.py
+src/binventory/activation/providers/*_vendor.py
+src/binventory/activation/providers/local/
+
+# Analysis / firmware-derived artifacts
+*.bndb
+*.db
+*.db-wal
+*.db-shm
+analysis/
