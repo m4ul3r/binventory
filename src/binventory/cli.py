@@ -16,9 +16,15 @@ from .config import Settings, find_project_dir
 
 def _load_settings(project: Optional[str]) -> Settings:
     """Load settings from the project directory."""
-    if project:
-        return Settings.load(Path(project))
-    return Settings.load(find_project_dir())
+    try:
+        if project:
+            return Settings.load(Path(project))
+        return Settings.load(find_project_dir())
+    except FileNotFoundError as exc:
+        # Expected condition (no project / no config) — render cleanly
+        # instead of dumping a traceback. Click prints "Error: <msg>" to
+        # stderr and exits 1.
+        raise click.ClickException(str(exc)) from exc
 
 
 def _get_firmware_id(settings: Settings) -> int:
