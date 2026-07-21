@@ -147,6 +147,21 @@ def build_index(
         with transaction(conn) as txn:
             resolve_dependencies(txn, firmware_id, rootfs)
 
+        # --- Stage 6: Activation / reachability graph (Phase 1.5) ---
+        # Best-effort: a provider bug must never break the inventory index.
+        _print_status("Building activation graph...")
+        try:
+            from binventory.activation.orchestrator import build_activation
+
+            coverage = build_activation(conn, firmware_id, rootfs)
+            for c in coverage:
+                if c.detected:
+                    _print_status(
+                        f"  {c.provider}: {c.nodes} nodes, {c.edges} edges"
+                    )
+        except Exception as exc:  # noqa: BLE001 — never fatal
+            _print_status(f"  activation graph skipped: {exc}")
+
         _print_status("Indexing complete.")
 
     finally:
@@ -179,8 +194,15 @@ def _prepare_firmware(
 
 
 def _delete_firmware_data(conn: sqlite3.Connection, firmware_id: int) -> None:
-    """Remove all indexed data for a firmware so it can be re-indexed."""
-    # Delete in dependency-safe order.
+    """Remove all indexed data for a firmware so it can be re-indexed.
+
+    Deletes every table that references ``binary``/``firmware`` before the
+    ``binary`` rows themselves, so the FK constraints (enforced via
+    ``PRAGMA foreign_keys=ON``) hold at each step. Note the maintenance
+    coupling: any new table that references ``binary`` must be cleared here
+    too — the v2 activation tables are an example.
+    """
+    # symbol_resolution -> symbol -> binary
     conn.execute(
         """DELETE FROM symbol_resolution WHERE import_symbol_id IN (
             SELECT id FROM symbol WHERE binary_id IN (
@@ -201,8 +223,21 @@ def _delete_firmware_data(conn: sqlite3.Connection, firmware_id: int) -> None:
         )""",
         (firmware_id,),
     )
+    # v2 activation tier: activation_edge -> activation_node -> binary.
+    conn.execute(
+        "DELETE FROM activation_edge WHERE firmware_id = ?", (firmware_id,)
+    )
+    conn.execute(
+        "DELETE FROM activation_node WHERE firmware_id = ?", (firmware_id,)
+    )
     conn.execute(
         "DELETE FROM lib_search_path WHERE firmware_id = ?", (firmware_id,)
+    )
+    # binary.symlink_target_id is self-referential; break those links first so
+    # the bulk delete below is independent of SQLite's intra-statement row order.
+    conn.execute(
+        "UPDATE binary SET symlink_target_id = NULL WHERE firmware_id = ?",
+        (firmware_id,),
     )
     conn.execute("DELETE FROM binary WHERE firmware_id = ?", (firmware_id,))
 

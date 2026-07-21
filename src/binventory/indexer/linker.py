@@ -100,23 +100,30 @@ def resolve_dependencies(
 def _resolve_needed(
     conn: sqlite3.Connection, firmware_id: int, rootfs: Path
 ) -> None:
-    """Resolve DT_NEEDED names to binary ids."""
-    # Gather search paths in priority order.
+    """Resolve DT_NEEDED names to binary ids.
+
+    Mirrors the dynamic linker's search order: a binary's own
+    DT_RPATH/DT_RUNPATH (with ``$ORIGIN`` expanded) is consulted before the
+    global ld.so.conf / default paths.  SONAME matching is tried first as a
+    path-independent shortcut.
+    """
+    # Gather global search paths in priority order (ld.so.conf entries first).
     search_rows = conn.execute(
         "SELECT path FROM lib_search_path WHERE firmware_id = ? ORDER BY priority",
         (firmware_id,),
     ).fetchall()
-    search_paths = [row["path"] for row in search_rows]
+    global_paths = [row["path"] for row in search_rows]
 
     # Add default paths that aren't already present.
-    existing = set(search_paths)
+    existing = set(global_paths)
     for dp in _DEFAULT_SEARCH_PATHS:
         if dp not in existing:
-            search_paths.append(dp)
+            global_paths.append(dp)
 
-    # Get all unresolved dependencies.
+    # Get all unresolved dependencies, with the consumer's path (for $ORIGIN)
+    # and its RPATH/RUNPATH.
     rows = conn.execute(
-        """SELECT d.binary_id, d.needed_name
+        """SELECT d.binary_id, d.needed_name, b.path AS consumer_path, b.rpath
            FROM dependency d
            JOIN binary b ON d.binary_id = b.id
            WHERE b.firmware_id = ? AND d.resolved_id IS NULL""",
@@ -127,7 +134,7 @@ def _resolve_needed(
         binary_id = row["binary_id"]
         needed_name = row["needed_name"]
 
-        # 1. Try SONAME match.
+        # 1. Try SONAME match (path-independent).
         lib = queries.find_binary_by_soname(conn, firmware_id, needed_name)
         if lib is not None:
             queries.update_dependency_resolved(
@@ -135,7 +142,11 @@ def _resolve_needed(
             )
             continue
 
-        # 2. Try matching by filename in search paths.
+        # 2. Try matching by filename: consumer RPATH/RUNPATH first, then the
+        #    global search paths.
+        search_paths = (
+            _rpath_dirs(row["rpath"], row["consumer_path"]) + global_paths
+        )
         resolved = _find_lib_in_paths(
             conn, firmware_id, needed_name, search_paths
         )
@@ -145,16 +156,40 @@ def _resolve_needed(
             )
 
 
+def _rpath_dirs(rpath: Optional[str], consumer_path: str) -> list[str]:
+    """Expand a consumer's DT_RPATH/DT_RUNPATH into search directories.
+
+    ``$ORIGIN`` (and ``${ORIGIN}``) expands to the directory containing the
+    consuming binary, matching the dynamic linker.  Entries are colon-separated.
+    """
+    if not rpath:
+        return []
+    origin = os.path.dirname(consumer_path)
+    dirs: list[str] = []
+    for entry in rpath.split(":"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        entry = entry.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+        dirs.append(entry)
+    return dirs
+
+
 def _find_lib_in_paths(
     conn: sqlite3.Connection,
     firmware_id: int,
     lib_name: str,
     search_paths: list[str],
 ) -> Optional[int]:
-    """Try to locate a library by name in the given search paths."""
+    """Try to locate a library by name in the given search paths.
+
+    ``binary.path`` is stored rootfs-relative with no leading slash, so each
+    candidate is normalised (``..`` collapsed) and stripped of any leading
+    slash before lookup — otherwise an absolute search dir like ``/usr/lib``
+    would never match the stored ``usr/lib`` form.
+    """
     for sp in search_paths:
-        # Construct the expected path (e.g. /lib/libfoo.so.1).
-        candidate = sp.rstrip("/") + "/" + lib_name
+        candidate = os.path.normpath(sp.rstrip("/") + "/" + lib_name).lstrip("/")
         binfo = queries.get_binary_by_path(conn, firmware_id, candidate)
         if binfo is not None:
             return binfo.id
