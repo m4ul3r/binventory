@@ -104,8 +104,11 @@ def analyze_batch(
         # Build the work list: (binary_info, binary_path, bndb_path)
         work: list[tuple[BinaryInfo, Path, Path]] = []
         for binary in pending:
-            binary_abs = rootfs / binary.path
-            # Mirror the rootfs structure in bndb_dir.
+            # Prefer the recorded on-disk source path (correct for composed
+            # multi-partition layers); fall back to rootfs/path for older
+            # single-layer indexes that predate the source_path column.
+            binary_abs = Path(binary.source_path) if binary.source_path else rootfs / binary.path
+            # Mirror the composed namespace in bndb_dir.
             bndb_path = bndb_dir / (binary.path + ".bndb")
             work.append((binary, binary_abs, bndb_path))
 

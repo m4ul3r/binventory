@@ -164,7 +164,7 @@ class TestImpactAnalysis:
     def test_libC_impact(self, tmp_db):
         _, graph = _build_graph(tmp_db)
         result = graph.impact_analysis("/usr/lib/libC")
-        assert result["library"] == "/usr/lib/libC"
+        assert result["binary_path"] == "/usr/lib/libC"
         assert set(result["affected_binaries"]) == {
             "/usr/bin/app", "/usr/lib/libB", "/usr/bin/tool"
         }

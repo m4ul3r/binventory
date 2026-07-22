@@ -36,10 +36,10 @@ def insert_binary(conn: sqlite3.Connection, b: BinaryInfo) -> int:
     cur = conn.execute(
         """INSERT INTO binary (
             firmware_id, path, sha256, size, elf_type, machine, soname,
-            is_symlink, symlink_target_id,
+            source_path, is_symlink, symlink_target_id,
             file_mode, file_uid, file_gid, is_setuid, is_setgid, is_world_writable,
             nx, pie, relro, canary, fortify, rpath
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             b.firmware_id,
             b.path,
@@ -48,6 +48,7 @@ def insert_binary(conn: sqlite3.Connection, b: BinaryInfo) -> int:
             b.elf_type,
             b.machine,
             b.soname,
+            b.source_path,
             int(b.is_symlink),
             b.symlink_target_id,
             b.permissions.mode,
@@ -160,6 +161,37 @@ def update_dependency_resolved(
     )
 
 
+def rename_firmware(
+    conn: sqlite3.Connection, firmware_id: int, new_name: str
+) -> None:
+    """Change the display name of a firmware record."""
+    conn.execute(
+        "UPDATE firmware SET name = ? WHERE id = ?",
+        (new_name, firmware_id),
+    )
+
+
+def mark_bn_analyzed(
+    conn: sqlite3.Connection,
+    binary_id: int,
+    bndb_path: str,
+    analyzed_at: str,
+    func_count: Optional[int] = None,
+) -> None:
+    """Mark a binary as analyzed from a pre-existing BNDB (reconcile).
+
+    Unlike :func:`update_bn_status`, ``func_count`` is optional — reconcile
+    records that a valid BNDB exists on disk without opening it, so the
+    function count stays unknown (``NULL``) until a real analysis runs.
+    """
+    conn.execute(
+        """UPDATE binary SET
+            bn_analyzed = 1, bndb_path = ?, bn_func_count = ?, bn_analyzed_at = ?
+        WHERE id = ?""",
+        (bndb_path, func_count, analyzed_at, binary_id),
+    )
+
+
 def update_symlink_target(
     conn: sqlite3.Connection, binary_id: int, target_id: int
 ) -> None:
@@ -193,6 +225,9 @@ def update_bn_status(
 
 def _row_to_binary(row: sqlite3.Row) -> BinaryInfo:
     """Convert a database row to a BinaryInfo dataclass."""
+    # source_path was added after the initial release; a pre-existing database
+    # opened read-only (which skips migration) may not have the column yet.
+    keys = row.keys()
     return BinaryInfo(
         id=row["id"],
         firmware_id=row["firmware_id"],
@@ -202,6 +237,7 @@ def _row_to_binary(row: sqlite3.Row) -> BinaryInfo:
         elf_type=row["elf_type"],
         machine=row["machine"],
         soname=row["soname"],
+        source_path=row["source_path"] if "source_path" in keys else None,
         is_symlink=bool(row["is_symlink"]),
         symlink_target_id=row["symlink_target_id"],
         permissions=FilePermissions(
@@ -257,6 +293,37 @@ def get_binary_by_path(
         (firmware_id, path),
     ).fetchone()
     return _row_to_binary(row) if row else None
+
+
+def find_binaries_by_basename(
+    conn: sqlite3.Connection, firmware_id: int, name: str
+) -> list[BinaryInfo]:
+    """Find binaries whose path ends in ``name`` (basename or path suffix).
+
+    Matches ``path = name``, ``path`` ending in ``/name`` (basename match),
+    or ``path`` ending in ``name`` (suffix match). Ordered by path so results
+    are stable. Used for the ``which`` command and not-found "did you mean"
+    hints when an exact-path lookup misses.
+
+    The ``LIKE`` prefilter escapes ``%``/``_`` so a name like ``app_1`` is not
+    treated as a wildcard, and results are re-checked in Python with a
+    case-sensitive suffix comparison (SQLite ``LIKE`` is case-insensitive).
+    """
+    esc = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = conn.execute(
+        r"""SELECT * FROM binary
+           WHERE firmware_id = ?
+             AND (path = ? OR path LIKE ? ESCAPE '\' OR path LIKE ? ESCAPE '\')
+           ORDER BY path""",
+        (firmware_id, name, f"%/{esc}", f"%{esc}"),
+    ).fetchall()
+    return [
+        _row_to_binary(row)
+        for row in rows
+        if row["path"] == name
+        or row["path"].endswith("/" + name)
+        or row["path"].endswith(name)
+    ]
 
 
 def get_binary_by_id(

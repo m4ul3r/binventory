@@ -114,9 +114,10 @@ def _resolve_needed(
         if dp not in existing:
             search_paths.append(dp)
 
-    # Get all unresolved dependencies.
+    # Get all unresolved dependencies, along with the consumer's own path and
+    # RPATH/RUNPATH so per-binary search directories can be honored.
     rows = conn.execute(
-        """SELECT d.binary_id, d.needed_name
+        """SELECT d.binary_id, d.needed_name, b.path AS binary_path, b.rpath
            FROM dependency d
            JOIN binary b ON d.binary_id = b.id
            WHERE b.firmware_id = ? AND d.resolved_id IS NULL""",
@@ -127,22 +128,55 @@ def _resolve_needed(
         binary_id = row["binary_id"]
         needed_name = row["needed_name"]
 
-        # 1. Try SONAME match.
-        lib = queries.find_binary_by_soname(conn, firmware_id, needed_name)
-        if lib is not None:
-            queries.update_dependency_resolved(
-                conn, binary_id, needed_name, lib.id
-            )
-            continue
+        # Resolution follows the dynamic linker's directory order so that a
+        # library actually on the search path wins over an arbitrary
+        # same-SONAME copy elsewhere in the tree:
+        #   1. DT_RPATH / DT_RUNPATH (with $ORIGIN expansion) — authoritative.
+        rpath_dirs = _expand_rpath(row["rpath"], row["binary_path"])
+        resolved = _find_lib_in_paths(conn, firmware_id, needed_name, rpath_dirs)
 
-        # 2. Try matching by filename in search paths.
-        resolved = _find_lib_in_paths(
-            conn, firmware_id, needed_name, search_paths
-        )
+        #   2. The global search paths (ld.so.conf + defaults), by filename.
+        if resolved is None:
+            resolved = _find_lib_in_paths(
+                conn, firmware_id, needed_name, search_paths
+            )
+
+        #   3. Last resort: a SONAME match anywhere in the indexed tree. This
+        #      still recovers vendor libraries in non-standard directories that
+        #      the loader itself would only find via rpath/cache.
+        if resolved is None:
+            lib = queries.find_binary_by_soname(conn, firmware_id, needed_name)
+            if lib is not None:
+                resolved = lib.id
+
         if resolved is not None:
             queries.update_dependency_resolved(
                 conn, binary_id, needed_name, resolved
             )
+
+
+def _expand_rpath(rpath: Optional[str], binary_path: str) -> list[str]:
+    """Expand a ``:``-joined RPATH/RUNPATH into composed-relative directories.
+
+    ``$ORIGIN`` (and ``${ORIGIN}``) expand to the directory of the consuming
+    binary. Leading slashes are stripped so the result matches the
+    rootfs-relative paths stored in the index.
+    """
+    if not rpath:
+        return []
+
+    origin = os.path.dirname(binary_path)
+    dirs: list[str] = []
+    for part in rpath.split(":"):
+        part = part.strip()
+        if not part:
+            continue
+        part = part.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+        part = part.lstrip("/")
+        if not part:
+            continue
+        dirs.append(os.path.normpath(part))
+    return dirs
 
 
 def _find_lib_in_paths(
@@ -151,10 +185,15 @@ def _find_lib_in_paths(
     lib_name: str,
     search_paths: list[str],
 ) -> Optional[int]:
-    """Try to locate a library by name in the given search paths."""
+    """Try to locate a library by name in the given search paths.
+
+    Indexed binary paths are relative to the rootfs (no leading slash), so
+    each search directory is normalised the same way before matching — an
+    ``/usr/lib`` entry from ld.so.conf is compared as ``usr/lib``.
+    """
     for sp in search_paths:
-        # Construct the expected path (e.g. /lib/libfoo.so.1).
-        candidate = sp.rstrip("/") + "/" + lib_name
+        rel_dir = sp.strip("/")
+        candidate = (rel_dir + "/" + lib_name) if rel_dir else lib_name
         binfo = queries.get_binary_by_path(conn, firmware_id, candidate)
         if binfo is not None:
             return binfo.id

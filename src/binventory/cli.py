@@ -12,6 +12,99 @@ from typing import Optional
 import click
 
 from .config import Settings, find_project_dir
+from .models import Layer
+
+
+def _build_layers(rootfs_path: Optional[str], layer_specs: tuple[str, ...]) -> list[Layer]:
+    """Build the ordered layer list from a ROOTFS_PATH and --layer specs.
+
+    Each spec is ``PATH:MOUNT``; MOUNT is taken as the final ``:``-delimited
+    field so filesystem paths (which do not contain ``:`` on Linux) parse
+    cleanly. A bare ROOTFS_PATH becomes the layer mounted at ``/``.
+    """
+    layers: list[Layer] = []
+    if rootfs_path:
+        layers.append(Layer(path=str(Path(rootfs_path).resolve()), mount="/"))
+
+    for spec in layer_specs:
+        if ":" not in spec:
+            raise click.BadParameter(
+                f"--layer '{spec}' must be PATH:MOUNT (e.g. /mnt/p16:/rootfs2)"
+            )
+        path_part, mount_part = spec.rsplit(":", 1)
+        if not path_part or not mount_part:
+            raise click.BadParameter(
+                f"--layer '{spec}' must be PATH:MOUNT (e.g. /mnt/p16:/rootfs2)"
+            )
+        _validate_mount(mount_part)
+        resolved = Path(path_part).resolve()
+        if not resolved.exists():
+            raise click.BadParameter(f"--layer path does not exist: {path_part}")
+        layers.append(Layer(path=str(resolved), mount=mount_part))
+
+    return layers
+
+
+def _validate_mount(mount: str) -> None:
+    """Reject mountpoints that would escape the composed namespace.
+
+    A ``..`` component lets an indexed path climb out of the rootfs, and later
+    out of the ``bndbs/`` output directory when BNDB paths are derived from it.
+    """
+    if ".." in mount.split("/"):
+        raise click.BadParameter(
+            f"--layer mount '{mount}' must not contain '..' components"
+        )
+
+
+# A Binary Ninja database is a SQLite file and begins with this magic string.
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def _is_valid_bndb(path: Path) -> bool:
+    """True if *path* looks like a real (non-truncated) Binary Ninja database.
+
+    Guards ``reconcile`` against marking an empty or corrupt file as analyzed;
+    a full open-with-BN check is deferred to the actual analyze pass.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size < len(_SQLITE_MAGIC):
+            return False
+        with open(path, "rb") as f:
+            return f.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _resolve_binary_ref(conn, firmware_id: int, ref: str) -> str:
+    """Resolve a user-supplied binary reference to an exact indexed path.
+
+    Tries an exact path match first, then a basename/suffix match. Exits
+    non-zero (consistently with ``info``) when nothing matches, and offers a
+    "did you mean" hint when the basename is ambiguous. Returns the resolved
+    path on success.
+    """
+    from .db.queries import get_binary_by_path, find_binaries_by_basename
+
+    if get_binary_by_path(conn, firmware_id, ref) is not None:
+        return ref
+
+    candidates = find_binaries_by_basename(conn, firmware_id, ref)
+    if len(candidates) == 1:
+        resolved = candidates[0].path
+        click.echo(f"Note: resolved '{ref}' to '{resolved}'", err=True)
+        return resolved
+
+    if len(candidates) > 1:
+        click.echo(f"Error: '{ref}' is ambiguous. Did you mean:", err=True)
+        for c in candidates[:10]:
+            click.echo(f"  {c.path}", err=True)
+        if len(candidates) > 10:
+            click.echo(f"  ... and {len(candidates) - 10} more", err=True)
+        raise SystemExit(1)
+
+    click.echo(f"Error: binary '{ref}' not found.", err=True)
+    raise SystemExit(1)
 
 
 def _load_settings(project: Optional[str]) -> Settings:
@@ -67,28 +160,80 @@ def main(ctx, project):
 
 
 @main.command()
-@click.argument("rootfs_path", type=click.Path(exists=True))
+@click.argument("rootfs_path", type=click.Path(exists=True), required=False)
 @click.option("--name", "-n", required=True, help="Name for this firmware image")
 @click.option("--output", "-o", default=".", help="Output directory for analysis artifacts")
-def init(rootfs_path, name, output):
-    """Initialize a new firmware analysis project."""
+@click.option(
+    "--layer",
+    "layer_specs",
+    multiple=True,
+    metavar="PATH:MOUNT",
+    help="Add a partition layer mounted at MOUNT (repeatable, e.g. "
+    "'/mnt/p14:/ --layer /mnt/p16:/rootfs2'). Composes a multi-partition rootfs.",
+)
+@click.option("--force", is_flag=True, help="Overwrite an existing project in --output")
+def init(rootfs_path, name, output, layer_specs, force):
+    """Initialize a new firmware analysis project.
+
+    Point at a single extracted rootfs (ROOTFS_PATH), or compose several
+    partitions with one or more --layer PATH:MOUNT options (highest-value for
+    firmware whose runtime root spans partitions, e.g. p16 mounted at
+    /rootfs2). ROOTFS_PATH, if also given, becomes the layer mounted at '/'.
+    """
     output_dir = Path(output).resolve()
+
+    config_path = output_dir / "binventory.toml"
+    if config_path.exists() and not force:
+        click.echo(
+            f"Error: {config_path} already exists. Use --force to overwrite.",
+            err=True,
+        )
+        raise SystemExit(1)
+
+    layers = _build_layers(rootfs_path, layer_specs)
+    if not layers:
+        click.echo(
+            "Error: provide a ROOTFS_PATH and/or one or more --layer PATH:MOUNT.",
+            err=True,
+        )
+        raise SystemExit(1)
+
+    root_layer = next((l for l in layers if l.mount.strip("/") == ""), layers[0])
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     settings = Settings(
         name=name,
-        rootfs=Path(rootfs_path).resolve(),
+        rootfs=Path(root_layer.path).resolve(),
         output_dir=output_dir,
+        layers=layers,
     )
+
+    # A re-init must not leave a stale index behind: the old database still
+    # holds the previous firmware row (keyed UNIQUE on rootfs_path/name), so a
+    # subsequent 'index' would collide. Remove it so indexing starts clean.
+    if force:
+        for db_file in (
+            settings.db_path,
+            settings.db_path.with_name(settings.db_path.name + "-wal"),
+            settings.db_path.with_name(settings.db_path.name + "-shm"),
+        ):
+            db_file.unlink(missing_ok=True)
+
     settings.save()
 
     # Create bndbs directory
     settings.bndbs_path.mkdir(parents=True, exist_ok=True)
 
     click.echo(f"Initialized bInventory project '{name}'")
-    click.echo(f"  Rootfs:  {settings.rootfs}")
+    if settings.is_composed:
+        click.echo(f"  Layers ({len(layers)}):")
+        for l in layers:
+            click.echo(f"    {l.mount:12s} <- {l.path}")
+    else:
+        click.echo(f"  Rootfs:  {settings.rootfs}")
     click.echo(f"  Output:  {output_dir}")
-    click.echo(f"  Config:  {output_dir / 'binventory.toml'}")
+    click.echo(f"  Config:  {config_path}")
     click.echo(f"\nRun 'binventory index' to start Phase 1 indexing.")
 
 
@@ -106,6 +251,7 @@ def index(ctx, force):
         output_dir=settings.output_dir,
         name=settings.name,
         force=force,
+        layers=settings.layers,
     )
     click.echo(f"\nDatabase: {db_path}", err=True)
 
@@ -188,6 +334,69 @@ def status(ctx, as_json):
         click.echo(f"Symlinks:    {stats['symlinks']}")
 
 
+@main.command()
+@click.pass_context
+def reconcile(ctx):
+    """Mark binaries whose .bndb already exists in bndbs/ as analyzed.
+
+    Scans the project's bndbs/ mirror and, for every pending binary whose
+    matching '<path>.bndb' is present and non-empty, records it as analyzed
+    without re-running Binary Ninja. Recovers prior analysis after moving,
+    renaming, or merging projects. Function counts stay unknown until a real
+    analyze pass fills them in.
+    """
+    from datetime import datetime, timezone
+
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+
+    from .db.connection import connect
+    from .db.queries import get_pending_analysis, mark_bn_analyzed
+
+    bndb_dir = settings.bndbs_path
+    conn = connect(settings.db_path)
+    try:
+        pending = get_pending_analysis(conn, firmware_id, max_size=0)
+        reconciled = 0
+        analyzed_at = datetime.now(timezone.utc).isoformat()
+        for binary in pending:
+            bndb_path = bndb_dir / (binary.path + ".bndb")
+            if _is_valid_bndb(bndb_path):
+                mark_bn_analyzed(conn, binary.id, str(bndb_path), analyzed_at)
+                reconciled += 1
+        conn.commit()
+    finally:
+        conn.close()
+
+    remaining = len(pending) - reconciled
+    click.echo(f"Reconciled {reconciled} pre-existing BNDBs; {remaining} still pending.")
+
+
+@main.command()
+@click.argument("new_name")
+@click.pass_context
+def rename(ctx, new_name):
+    """Change the project's internal firmware name (DB + binventory.toml)."""
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+    old_name = settings.name
+
+    from .db.connection import connect
+    from .db.queries import rename_firmware
+
+    conn = connect(settings.db_path)
+    try:
+        rename_firmware(conn, firmware_id, new_name)
+        conn.commit()
+    finally:
+        conn.close()
+
+    settings.name = new_name
+    settings.save()
+
+    click.echo(f"Renamed firmware '{old_name}' -> '{new_name}'")
+
+
 # ---------------------------------------------------------------------------
 # Query commands
 # ---------------------------------------------------------------------------
@@ -228,7 +437,7 @@ def ls_cmd(ctx, elf_type, path_glob, no_pie, no_canary, no_nx, setuid, as_json):
     if as_json:
         data = [
             {
-                "path": b.path,
+                "binary_path": b.path,
                 "elf_type": b.elf_type,
                 "size": b.size,
                 "pie": b.security.pie,
@@ -272,18 +481,15 @@ def info(ctx, binary_path, as_json):
     from .db.queries import get_binary_by_path, get_dependencies
 
     conn = connect(settings.db_path, readonly=True)
+    binary_path = _resolve_binary_ref(conn, firmware_id, binary_path)
     b = get_binary_by_path(conn, firmware_id, binary_path)
-    if b is None:
-        click.echo(f"Error: binary '{binary_path}' not found.", err=True)
-        conn.close()
-        raise SystemExit(1)
 
     deps = get_dependencies(conn, b.id)
     conn.close()
 
     if as_json:
         data = {
-            "path": b.path,
+            "binary_path": b.path,
             "sha256": b.sha256,
             "size": b.size,
             "elf_type": b.elf_type,
@@ -353,13 +559,14 @@ def deps(ctx, binary_path, transitive, as_json):
     from .query.engine import QueryEngine
 
     engine = QueryEngine(settings.db_path, firmware_id)
+    binary_path = _resolve_binary_ref(engine.conn, firmware_id, binary_path)
     result = engine.dependencies(binary_path, transitive=transitive)
 
     if transitive:
         # result is a set of paths
         data = sorted(result)
         if as_json:
-            click.echo(json.dumps({"binary": binary_path, "transitive_deps": data}, indent=2))
+            click.echo(json.dumps({"binary_path": binary_path, "transitive_deps": data}, indent=2))
         else:
             click.echo(f"Transitive dependencies of {binary_path} ({len(data)}):")
             for dep in data:
@@ -368,7 +575,7 @@ def deps(ctx, binary_path, transitive, as_json):
         # result is list of (needed_name, resolved_id)
         if as_json:
             data = [{"name": name, "resolved": rid is not None} for name, rid in result]
-            click.echo(json.dumps({"binary": binary_path, "dependencies": data}, indent=2))
+            click.echo(json.dumps({"binary_path": binary_path, "dependencies": data}, indent=2))
         else:
             click.echo(f"Dependencies of {binary_path}:")
             for name, rid in result:
@@ -389,20 +596,21 @@ def rdeps(ctx, library_path, transitive, as_json):
     from .query.engine import QueryEngine
 
     engine = QueryEngine(settings.db_path, firmware_id)
+    library_path = _resolve_binary_ref(engine.conn, firmware_id, library_path)
     result = engine.reverse_dependencies(library_path, transitive=transitive)
 
     if transitive:
         data = sorted(result)
         if as_json:
-            click.echo(json.dumps({"library": library_path, "reverse_deps": data}, indent=2))
+            click.echo(json.dumps({"binary_path": library_path, "reverse_deps": data}, indent=2))
         else:
             click.echo(f"Reverse dependencies of {library_path} ({len(data)}):")
             for dep in data:
                 click.echo(f"  {dep}")
     else:
         if as_json:
-            data = [{"path": b.path, "elf_type": b.elf_type} for b in result]
-            click.echo(json.dumps({"library": library_path, "reverse_deps": data}, indent=2))
+            data = [{"binary_path": b.path, "elf_type": b.elf_type} for b in result]
+            click.echo(json.dumps({"binary_path": library_path, "reverse_deps": data}, indent=2))
         else:
             click.echo(f"Binaries depending on {library_path}:")
             for b in result:
@@ -492,6 +700,38 @@ def exports_cmd(ctx, pattern, as_json):
             for s in sorted(syms):
                 click.echo(f"    {s}")
         click.echo(f"\n{len(grouped)} binaries, {len(results)} exports", err=True)
+
+
+@main.command("which")
+@click.argument("name")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.pass_context
+def which_cmd(ctx, name, as_json):
+    """Resolve a bare NAME (or path suffix) to full indexed path(s).
+
+    Useful after composition adds a non-obvious prefix (e.g. 'rootfs2/') — a
+    basename lookup finds the binary without the operator knowing the prefix.
+    """
+    settings = _load_settings(ctx.obj["project"])
+    firmware_id = _get_firmware_id(settings)
+
+    from .db.connection import connect
+    from .db.queries import find_binaries_by_basename
+
+    conn = connect(settings.db_path, readonly=True)
+    matches = find_binaries_by_basename(conn, firmware_id, name)
+    conn.close()
+
+    if as_json:
+        data = [{"binary_path": b.path, "elf_type": b.elf_type} for b in matches]
+        click.echo(json.dumps(data, indent=2))
+    else:
+        for b in matches:
+            click.echo(b.path)
+        click.echo(f"\n{len(matches)} matches", err=True)
+
+    if not matches:
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +837,7 @@ def impact(ctx, library_path, as_json):
     from .query.engine import QueryEngine
 
     engine = QueryEngine(settings.db_path, firmware_id)
+    library_path = _resolve_binary_ref(engine.conn, firmware_id, library_path)
 
     try:
         result = engine.impact_analysis(library_path)
