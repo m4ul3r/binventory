@@ -483,40 +483,111 @@ def search_symbols(
     return results
 
 
+_column_cache: dict[int, set[str]] = {}
+
+
+def _symbol_has_demangled(conn: sqlite3.Connection) -> bool:
+    """Return True if the symbol table has a ``demangled`` column.
+
+    Cached per connection so old indexes (created before the column existed)
+    degrade to mangled-only matching instead of raising ``no such column``.
+    """
+    key = id(conn)
+    cols = _column_cache.get(key)
+    if cols is None:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(symbol)")}
+        _column_cache[key] = cols
+    return "demangled" in cols
+
+
+def _symbol_match_clause(conn: sqlite3.Connection, mode: str) -> tuple[str, list]:
+    """Build the WHERE fragment and params matching a symbol against *pattern*.
+
+    ``mode`` is one of:
+    - ``"raw"``      — match only the mangled name.
+    - ``"demangled"`` — match only the demangled name (full form or
+      function name with the parameter list ignored).
+    - ``"either"``   — match the mangled or the demangled name (default).
+
+    The caller supplies the ``pattern`` params in the returned order.
+    """
+    has_dem = _symbol_has_demangled(conn)
+    if mode == "raw" or not has_dem:
+        return "s.name GLOB ?", ["pat"]
+
+    # "pat" matches the full demangled form; "pat_paren" (pattern + "(*") lets a
+    # bare function name match with its parameter list ignored, e.g. pattern
+    # "Foo::bar" matches "Foo::bar(int, char*)".
+    if mode == "demangled":
+        return "(s.demangled GLOB ? OR s.demangled GLOB ?)", ["pat", "pat_paren"]
+    # "either": mangled name, full demangled, or demangled without params.
+    return (
+        "(s.name GLOB ? OR s.demangled GLOB ? OR s.demangled GLOB ?)",
+        ["pat", "pat", "pat_paren"],
+    )
+
+
+def _resolve_match_params(param_kinds: list[str], pattern: str) -> list[str]:
+    """Expand param placeholders from :func:`_symbol_match_clause` to values."""
+    values: list[str] = []
+    for kind in param_kinds:
+        if kind == "pat":
+            values.append(pattern)
+        elif kind == "pat_paren":
+            values.append(pattern + "(*")
+    return values
+
+
 def search_imports_regex(
     conn: sqlite3.Connection,
     firmware_id: int,
     pattern: str,
-) -> list[tuple[str, str]]:
-    """Search imported symbol names matching a SQL pattern. Returns (binary_path, symbol_name)."""
+    mode: str = "either",
+) -> list[tuple[str, str, str | None]]:
+    """Search imported symbols matching a GLOB pattern.
+
+    ``mode`` selects which name is matched (see :func:`_symbol_match_clause`).
+    Returns ``(binary_path, symbol_name, demangled)`` tuples; ``demangled`` is
+    ``None`` for plain C symbols.
+    """
+    clause, kinds = _symbol_match_clause(conn, mode)
+    dem_col = "s.demangled" if _symbol_has_demangled(conn) else "NULL AS demangled"
     rows = conn.execute(
-        """SELECT DISTINCT b.path, s.name
+        f"""SELECT DISTINCT b.path, s.name, {dem_col}
         FROM symbol s
         JOIN binary b ON s.binary_id = b.id
         WHERE b.firmware_id = ? AND s.is_import = 1
-        AND s.name GLOB ?
+        AND {clause}
         ORDER BY b.path, s.name""",
-        (firmware_id, pattern),
+        [firmware_id] + _resolve_match_params(kinds, pattern),
     ).fetchall()
-    return [(row["path"], row["name"]) for row in rows]
+    return [(row["path"], row["name"], row["demangled"]) for row in rows]
 
 
 def search_exports_regex(
     conn: sqlite3.Connection,
     firmware_id: int,
     pattern: str,
-) -> list[tuple[str, str]]:
-    """Search exported symbol names matching a SQL pattern. Returns (binary_path, symbol_name)."""
+    mode: str = "either",
+) -> list[tuple[str, str, str | None]]:
+    """Search exported symbols matching a GLOB pattern.
+
+    ``mode`` selects which name is matched (see :func:`_symbol_match_clause`).
+    Returns ``(binary_path, symbol_name, demangled)`` tuples; ``demangled`` is
+    ``None`` for plain C symbols.
+    """
+    clause, kinds = _symbol_match_clause(conn, mode)
+    dem_col = "s.demangled" if _symbol_has_demangled(conn) else "NULL AS demangled"
     rows = conn.execute(
-        """SELECT DISTINCT b.path, s.name
+        f"""SELECT DISTINCT b.path, s.name, {dem_col}
         FROM symbol s
         JOIN binary b ON s.binary_id = b.id
         WHERE b.firmware_id = ? AND s.is_import = 0
-        AND s.name GLOB ?
+        AND {clause}
         ORDER BY b.path, s.name""",
-        (firmware_id, pattern),
+        [firmware_id] + _resolve_match_params(kinds, pattern),
     ).fetchall()
-    return [(row["path"], row["name"]) for row in rows]
+    return [(row["path"], row["name"], row["demangled"]) for row in rows]
 
 
 def get_all_dependencies_for_graph(

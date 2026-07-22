@@ -647,23 +647,82 @@ def rdeps(ctx, library_path, transitive, as_json):
                 click.echo(f"  {b.path} ({b.elf_type})")
 
 
+def _resolve_symbol_mode(raw: bool, demangled: bool) -> str:
+    """Map the --raw/--demangled flags to a search mode."""
+    if raw and demangled:
+        raise click.UsageError("--raw and --demangled are mutually exclusive.")
+    if raw:
+        return "raw"
+    if demangled:
+        return "demangled"
+    return "either"
+
+
+def _render_symbol_search(results, mode: str, as_json: bool, noun: str) -> None:
+    """Render import/export search results, demangled-first.
+
+    *results* is a list of dicts with ``binary_path``, ``symbol_name`` (mangled),
+    and ``symbol_demangled`` keys. *noun* is "imports" or "exports".
+    """
+    # Group by binary, preserving each symbol's mangled/demangled pair.
+    grouped: dict[str, list[dict]] = {}
+    for r in results:
+        grouped.setdefault(r["binary_path"], []).append(r)
+
+    if as_json:
+        data = []
+        for bpath in sorted(grouped):
+            syms = sorted(grouped[bpath], key=lambda r: r["symbol_name"])
+            data.append({
+                "binary_path": bpath,
+                "symbols": [
+                    {"name": r["symbol_name"], "demangled": r["symbol_demangled"]}
+                    for r in syms
+                ],
+            })
+        click.echo(json.dumps(data, indent=2))
+        return
+
+    for bpath in sorted(grouped):
+        click.echo(f"{bpath}")
+        for r in sorted(grouped[bpath], key=lambda r: r["symbol_name"]):
+            raw_name = r["symbol_name"]
+            dem = r["symbol_demangled"]
+            if mode == "raw" or not dem:
+                # No demangled form to show (or explicitly raw-only).
+                click.echo(f"    {raw_name}")
+            elif mode == "demangled":
+                click.echo(f"    {dem}")
+            else:
+                # Default: readable form primary, mangled beneath it.
+                click.echo(f"    {dem}")
+                click.echo(f"        {raw_name}")
+    click.echo(f"\n{len(grouped)} binaries, {len(results)} {noun}", err=True)
+
+
 @main.command("imports")
 @click.argument("pattern")
 @click.option("--type", "elf_type", type=click.Choice(["exec", "dyn"]), help="Filter by binary type")
+@click.option("--raw", "--mangled", "raw", is_flag=True, help="Match/display only the mangled name")
+@click.option("--demangled", is_flag=True, help="Match/display only the demangled name")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 @click.pass_context
-def imports_cmd(ctx, pattern, elf_type, as_json):
+def imports_cmd(ctx, pattern, elf_type, raw, demangled, as_json):
     """Search for binaries importing symbols matching PATTERN.
+
+    Matches the mangled or demangled (C++) name by default, so a plain
+    "PasGetMsgDataOfSize" finds the symbol without wildcards.
 
     PATTERN supports * wildcards and | alternation (e.g., "system|execve|popen").
     """
+    mode = _resolve_symbol_mode(raw, demangled)
     settings = _load_settings(ctx.obj["project"])
     firmware_id = _get_firmware_id(settings)
 
     from .query.engine import QueryEngine
 
     engine = QueryEngine(settings.db_path, firmware_id)
-    results = engine.search_imports(pattern)
+    results = engine.search_imports(pattern, mode)
 
     # Optional type filter
     if elf_type:
@@ -671,65 +730,39 @@ def imports_cmd(ctx, pattern, elf_type, as_json):
         elf_type_map = {"exec": "ET_EXEC", "dyn": "ET_DYN"}
         target_type = elf_type_map[elf_type]
         filtered = []
-        for bpath, sym in results:
-            b = get_binary_by_path(engine.conn, firmware_id, bpath)
+        for r in results:
+            b = get_binary_by_path(engine.conn, firmware_id, r["binary_path"])
             if b and b.elf_type == target_type:
-                filtered.append((bpath, sym))
+                filtered.append(r)
         results = filtered
 
-    if as_json:
-        # Group by binary
-        grouped: dict[str, list[str]] = {}
-        for bpath, sym in results:
-            grouped.setdefault(bpath, []).append(sym)
-        data = [{"binary_path": k, "symbols": v} for k, v in sorted(grouped.items())]
-        click.echo(json.dumps(data, indent=2))
-    else:
-        # Group by binary for readable output
-        grouped = {}
-        for bpath, sym in results:
-            grouped.setdefault(bpath, []).append(sym)
-        for bpath in sorted(grouped):
-            syms = grouped[bpath]
-            click.echo(f"{bpath}")
-            for s in sorted(syms):
-                click.echo(f"    {s}")
-        click.echo(f"\n{len(grouped)} binaries, {len(results)} imports", err=True)
+    _render_symbol_search(results, mode, as_json, "imports")
 
 
 @main.command("exports")
 @click.argument("pattern")
+@click.option("--raw", "--mangled", "raw", is_flag=True, help="Match/display only the mangled name")
+@click.option("--demangled", is_flag=True, help="Match/display only the demangled name")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 @click.pass_context
-def exports_cmd(ctx, pattern, as_json):
+def exports_cmd(ctx, pattern, raw, demangled, as_json):
     """Search for binaries exporting symbols matching PATTERN.
+
+    Matches the mangled or demangled (C++) name by default, so a plain
+    "PasGetMsgDataOfSize" finds the symbol without wildcards.
 
     PATTERN supports * wildcards and | alternation.
     """
+    mode = _resolve_symbol_mode(raw, demangled)
     settings = _load_settings(ctx.obj["project"])
     firmware_id = _get_firmware_id(settings)
 
     from .query.engine import QueryEngine
 
     engine = QueryEngine(settings.db_path, firmware_id)
-    results = engine.search_exports(pattern)
+    results = engine.search_exports(pattern, mode)
 
-    if as_json:
-        grouped: dict[str, list[str]] = {}
-        for bpath, sym in results:
-            grouped.setdefault(bpath, []).append(sym)
-        data = [{"binary_path": k, "symbols": v} for k, v in sorted(grouped.items())]
-        click.echo(json.dumps(data, indent=2))
-    else:
-        grouped = {}
-        for bpath, sym in results:
-            grouped.setdefault(bpath, []).append(sym)
-        for bpath in sorted(grouped):
-            syms = grouped[bpath]
-            click.echo(f"{bpath}")
-            for s in sorted(syms):
-                click.echo(f"    {s}")
-        click.echo(f"\n{len(grouped)} binaries, {len(results)} exports", err=True)
+    _render_symbol_search(results, mode, as_json, "exports")
 
 
 @main.command("which")
