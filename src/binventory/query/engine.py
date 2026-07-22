@@ -87,23 +87,25 @@ class QueryEngine:
             return []
         return get_reverse_dependencies(self.conn, info.id)
 
-    def search_imports(self, pattern: str) -> list[tuple[str, str]]:
+    def search_imports(self, pattern: str, mode: str = "either") -> list[dict]:
         """Search imported symbols matching a pattern.
 
         The pattern can use ``*`` wildcards (GLOB style) or ``|`` for
-        alternation. Returns list of ``(binary_path, symbol_name)`` tuples.
+        alternation. ``mode`` is ``"either"`` (mangled or demangled, default),
+        ``"raw"`` (mangled only), or ``"demangled"``. Returns a list of dicts
+        with keys ``binary_path``, ``symbol_name``, and ``symbol_demangled``.
         """
-        results = find_imports(self.conn, self.firmware_id, pattern)
-        return [(r["binary_path"], r["symbol_name"]) for r in results]
+        return find_imports(self.conn, self.firmware_id, pattern, mode)
 
-    def search_exports(self, pattern: str) -> list[tuple[str, str]]:
+    def search_exports(self, pattern: str, mode: str = "either") -> list[dict]:
         """Search exported symbols matching a pattern.
 
         The pattern can use ``*`` wildcards (GLOB style) or ``|`` for
-        alternation. Returns list of ``(binary_path, symbol_name)`` tuples.
+        alternation. ``mode`` is ``"either"`` (mangled or demangled, default),
+        ``"raw"`` (mangled only), or ``"demangled"``. Returns a list of dicts
+        with keys ``binary_path``, ``symbol_name``, and ``symbol_demangled``.
         """
-        results = find_exports(self.conn, self.firmware_id, pattern)
-        return [(r["binary_path"], r["symbol_name"]) for r in results]
+        return find_exports(self.conn, self.firmware_id, pattern, mode)
 
     def security_overview(self) -> dict:
         """Return aggregate security statistics for the firmware."""

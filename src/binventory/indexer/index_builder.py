@@ -13,6 +13,7 @@ from binventory.models import BinaryInfo, Dependency, Layer, LibSearchPath
 
 from .scanner import scan_layers
 from .elf_parser import parse_elf
+from .demangle import demangle_names
 from .linker import parse_ld_so_conf_composed, resolve_dependencies
 
 
@@ -102,6 +103,13 @@ def build_index(
 
                 all_syms = elf_result.imports + elf_result.exports
                 if all_syms:
+                    # Demangle C++ names so symbols can be found by their
+                    # human-readable form. Skips the subprocess entirely when
+                    # no name looks mangled (plain C binaries).
+                    dem_map = demangle_names([s.name for s in all_syms])
+                    if dem_map:
+                        for s in all_syms:
+                            s.demangled = dem_map.get(s.name)
                     queries.insert_symbols_batch(txn, all_syms)
 
                 # Insert dependencies.

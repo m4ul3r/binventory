@@ -21,7 +21,7 @@ def _pattern_to_globs(pattern: str) -> list[str]:
 
 
 def find_imports(
-    conn: sqlite3.Connection, firmware_id: int, pattern: str
+    conn: sqlite3.Connection, firmware_id: int, pattern: str, mode: str = "either"
 ) -> list[dict]:
     """Find imported symbols matching *pattern*.
 
@@ -29,32 +29,22 @@ def find_imports(
     ----------
     pattern : str
         A GLOB-style pattern (``*`` wildcards) or ``|``-separated alternation.
+    mode : str
+        ``"either"`` (default) matches the mangled or demangled name;
+        ``"raw"`` matches only the mangled name; ``"demangled"`` matches only
+        the demangled name.
 
     Returns
     -------
     list[dict]
-        Each dict has keys ``binary_path`` and ``symbol_name``.
+        Each dict has keys ``binary_path``, ``symbol_name`` (mangled), and
+        ``symbol_demangled`` (``None`` for plain C symbols).
     """
-    globs = _pattern_to_globs(pattern)
-    seen: set[tuple[str, str]] = set()
-    results: list[dict] = []
-    for glob_pat in globs:
-        rows = search_imports_regex(conn, firmware_id, glob_pat)
-        for binary_path, symbol_name in rows:
-            key = (binary_path, symbol_name)
-            if key not in seen:
-                seen.add(key)
-                results.append({
-                    "binary_path": binary_path,
-                    "symbol_name": symbol_name,
-                })
-    # Sort by binary_path then symbol_name for stable output
-    results.sort(key=lambda d: (d["binary_path"], d["symbol_name"]))
-    return results
+    return _collect(search_imports_regex, conn, firmware_id, pattern, mode)
 
 
 def find_exports(
-    conn: sqlite3.Connection, firmware_id: int, pattern: str
+    conn: sqlite3.Connection, firmware_id: int, pattern: str, mode: str = "either"
 ) -> list[dict]:
     """Find exported symbols matching *pattern*.
 
@@ -62,24 +52,36 @@ def find_exports(
     ----------
     pattern : str
         A GLOB-style pattern (``*`` wildcards) or ``|``-separated alternation.
+    mode : str
+        ``"either"`` (default) matches the mangled or demangled name;
+        ``"raw"`` matches only the mangled name; ``"demangled"`` matches only
+        the demangled name.
 
     Returns
     -------
     list[dict]
-        Each dict has keys ``binary_path`` and ``symbol_name``.
+        Each dict has keys ``binary_path``, ``symbol_name`` (mangled), and
+        ``symbol_demangled`` (``None`` for plain C symbols).
     """
+    return _collect(search_exports_regex, conn, firmware_id, pattern, mode)
+
+
+def _collect(search_fn, conn, firmware_id, pattern, mode) -> list[dict]:
+    """Run *search_fn* over each alternation part, dedupe, and sort."""
     globs = _pattern_to_globs(pattern)
     seen: set[tuple[str, str]] = set()
     results: list[dict] = []
     for glob_pat in globs:
-        rows = search_exports_regex(conn, firmware_id, glob_pat)
-        for binary_path, symbol_name in rows:
+        for binary_path, symbol_name, demangled in search_fn(
+            conn, firmware_id, glob_pat, mode
+        ):
             key = (binary_path, symbol_name)
             if key not in seen:
                 seen.add(key)
                 results.append({
                     "binary_path": binary_path,
                     "symbol_name": symbol_name,
+                    "symbol_demangled": demangled,
                 })
     results.sort(key=lambda d: (d["binary_path"], d["symbol_name"]))
     return results
@@ -96,7 +98,7 @@ def find_binaries_importing(
     grouped: dict[str, list[str]] = {}
     for name in symbol_names:
         rows = search_imports_regex(conn, firmware_id, name)
-        for binary_path, symbol_name in rows:
+        for binary_path, symbol_name, _demangled in rows:
             grouped.setdefault(binary_path, [])
             if symbol_name not in grouped[binary_path]:
                 grouped[binary_path].append(symbol_name)
