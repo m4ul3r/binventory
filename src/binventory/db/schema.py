@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS binary (
     elf_type            TEXT NOT NULL,
     machine             TEXT NOT NULL,
     soname              TEXT,
+    source_path         TEXT,
     is_symlink          INTEGER NOT NULL DEFAULT 0,
     symlink_target_id   INTEGER REFERENCES binary(id),
     file_mode           INTEGER NOT NULL DEFAULT 0,
@@ -96,6 +97,7 @@ def init_schema(conn) -> None:
     """Create all tables and indexes. Safe to call multiple times."""
     conn.executescript(CREATE_TABLES)
     conn.executescript(CREATE_INDEXES)
+    _migrate(conn)
     # Set schema version if not present
     cur = conn.execute("SELECT COUNT(*) FROM schema_version")
     if cur.fetchone()[0] == 0:
@@ -103,3 +105,14 @@ def init_schema(conn) -> None:
             "INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,)
         )
     conn.commit()
+
+
+def _migrate(conn) -> None:
+    """Apply in-place additive migrations to pre-existing databases.
+
+    Columns added after the initial release are appended here so older
+    ``binventory.db`` files keep working without a full re-index.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(binary)").fetchall()}
+    if "source_path" not in cols:
+        conn.execute("ALTER TABLE binary ADD COLUMN source_path TEXT")

@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .models import Layer
+
 
 @dataclass
 class AnalysisSettings:
@@ -23,6 +25,13 @@ class Settings:
     database: str = "binventory.db"
     bndb_dir: str = "bndbs"
     analysis: AnalysisSettings = field(default_factory=AnalysisSettings)
+    layers: list[Layer] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # A project always has at least one layer. When none is declared
+        # explicitly, the whole rootfs mounts at "/" (single-partition case).
+        if not self.layers:
+            self.layers = [Layer(path=str(self.rootfs), mount="/")]
 
     @property
     def db_path(self) -> Path:
@@ -31,6 +40,11 @@ class Settings:
     @property
     def bndbs_path(self) -> Path:
         return self.output_dir / self.bndb_dir
+
+    @property
+    def is_composed(self) -> bool:
+        """True when the runtime root spans more than one partition layer."""
+        return len(self.layers) > 1
 
     def save(self) -> None:
         """Write settings to binventory.toml in the output directory."""
@@ -47,6 +61,9 @@ bn_timeout = {self.analysis.bn_timeout}
 database = "{self.database}"
 bndbs = "{self.bndb_dir}"
 """
+        for layer in self.layers:
+            content += f'\n[[layers]]\npath = "{layer.path}"\nmount = "{layer.mount}"\n'
+
         config_path = self.output_dir / "binventory.toml"
         config_path.write_text(content)
 
@@ -75,6 +92,11 @@ bndbs = "{self.bndb_dir}"
             bn_timeout=analysis_data.get("bn_timeout", AnalysisSettings.bn_timeout),
         )
 
+        layers = [
+            Layer(path=entry["path"], mount=entry.get("mount", "/"))
+            for entry in data.get("layers", [])
+        ]
+
         return cls(
             name=project["name"],
             rootfs=Path(project["rootfs"]),
@@ -82,6 +104,7 @@ bndbs = "{self.bndb_dir}"
             database=paths.get("database", "binventory.db"),
             bndb_dir=paths.get("bndbs", "bndbs"),
             analysis=analysis,
+            layers=layers,
         )
 
 

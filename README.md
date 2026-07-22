@@ -30,10 +30,29 @@ binventory impact usr/lib/libcritical.so
 
 | Command | Description |
 |---------|-------------|
-| `binventory init <rootfs> --name <name> --output <dir>` | Initialize a project |
+| `binventory init <rootfs> --name <name> --output <dir> [--force]` | Initialize a project |
+| `binventory init --layer <path>:<mount> ... --name <name>` | Initialize a composed multi-partition project |
 | `binventory index [--force]` | Phase 1: index ELF headers (~60s) |
 | `binventory analyze [--workers N] [--resume]` | Phase 2: BN batch analysis (hours) |
+| `binventory reconcile` | Mark binaries whose `.bndb` already exists in `bndbs/` as analyzed |
+| `binventory rename <new-name>` | Change the project's internal firmware name |
 | `binventory status` | Show progress |
+
+#### Composed (multi-partition) rootfs
+
+Real firmware runtime roots are often a **composition of partitions** rather than one
+rootfs. Declare each partition as a layer with its mountpoint in the composed namespace:
+
+```bash
+binventory init --name acme_hub \
+  --layer /mnt/fw/p14:/ \
+  --layer /mnt/fw/p16:/rootfs2
+binventory index
+```
+
+Files from a layer mounted at `/rootfs2` are indexed under a `rootfs2/` path prefix, and
+symlinks that cross partitions (e.g. `usr/vendor/bin/* -> /rootfs2/...`) resolve across
+layers — so a consumer on `p14` resolves libraries that physically live on `p16`.
 
 ### Queries
 
@@ -45,6 +64,12 @@ binventory impact usr/lib/libcritical.so
 | `binventory rdeps <path> [--transitive]` | Reverse dependencies |
 | `binventory imports <pattern>` | Search imported symbols |
 | `binventory exports <pattern>` | Search exported symbols |
+| `binventory which <name>` | Resolve a bare name / path suffix to full indexed path(s) |
+
+`info`, `deps`, `rdeps`, and `impact` accept a bare **basename** (e.g. `netdaemon`) as
+well as a full path — an unambiguous basename resolves automatically, an ambiguous one
+prints a "did you mean" list, and an unknown name exits non-zero. Use `which` to list all
+matches for a name (handy when composition adds a non-obvious `rootfs2/` prefix).
 
 ### Security
 
@@ -55,7 +80,18 @@ binventory impact usr/lib/libcritical.so
 | `binventory ls --setuid` | Setuid binaries |
 | `binventory ls --no-pie --no-canary` | Weak security executables |
 
-All query commands support `--json` for machine-readable output.
+All query commands support `--json` for machine-readable output. Every JSON record keys a
+binary's path as **`binary_path`** consistently across commands (`ls`, `info`, `imports`,
+`exports`, `rdeps`), so automation consumers can rely on a single field name.
+
+### Dependency resolution
+
+`DT_NEEDED` names are resolved in dynamic-linker directory order: per-binary
+`DT_RPATH`/`DT_RUNPATH` first (with `$ORIGIN` expanded to the consumer's directory), then
+the `ld.so.conf(.d)` search paths plus the standard defaults, and finally — as a
+last-resort fallback — a SONAME match anywhere in the tree (which still recovers vendor
+libraries in non-standard directories). A library actually on the search path therefore
+wins over an arbitrary same-SONAME copy elsewhere.
 
 ## Architecture
 

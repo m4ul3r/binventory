@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import glob as globmod
 import os
+import posixpath
 import sqlite3
 from pathlib import Path
 from typing import Optional
 
 from binventory.db import queries
-from binventory.models import LibSearchPath
+from binventory.models import Layer, LibSearchPath
 
 
 # Default library search paths used by the dynamic linker.
@@ -75,6 +76,163 @@ def _parse_conf_file(
                 paths.append(dir_path)
 
 
+def parse_ld_so_conf_composed(layers: list[Layer]) -> list[str]:
+    """Parse ``ld.so.conf`` against the composed multi-layer namespace.
+
+    Unlike :func:`parse_ld_so_conf` (which anchors everything under one
+    on-disk root), this resolves *virtual* paths through the layer mount map:
+
+    * Seeding starts from the composed ``/etc/ld.so.conf`` — whichever layer
+      supplies that path at the visible root — rather than treating every
+      mounted partition's private config as a root config.
+    * ``include`` globs and directory entries are interpreted as virtual
+      composed paths. An absolute include such as
+      ``include /rootfs2/etc/ld.so.conf.d/*.conf`` is mapped onto the layer
+      mounted at ``/rootfs2`` (longest matching mount), so fragments on a
+      mounted partition are actually read.
+
+    Returns an ordered list of composed (virtual, leading-slash) library
+    search paths, e.g. ``/lib``, ``/rootfs2/usr/vendor/lib``. For a single
+    ``/`` layer this reduces exactly to :func:`parse_ld_so_conf` behaviour.
+
+    Limitation: an include glob is mapped to a single physical layer by its
+    literal leading path, so a wildcard that spans a mountpoint itself (e.g.
+    ``include /rootfs*/etc/*.conf`` with ``/rootfs2`` mounted separately) only
+    searches the root layer. Real ``ld.so.conf`` files wildcard the filename
+    (``/etc/ld.so.conf.d/*.conf``), which is handled; a wildcard in the mount
+    component is not expanded across layers.
+    """
+    mounts = _build_mount_map(layers)
+
+    paths: list[str] = []
+    seen: set[str] = set()
+    visited_files: set[str] = set()
+    _parse_composed_conf_file(
+        "/etc/ld.so.conf", mounts, paths, seen, visited_files
+    )
+    return paths
+
+
+def _build_mount_map(layers: list[Layer]) -> list[tuple[str, Path]]:
+    """Build ``(virtual-prefix, physical-base)`` pairs, longest prefix first.
+
+    The virtual prefix is the normalised mountpoint (``""`` for the ``/``
+    layer). Ordering matches the two rules the scanner applies when composing
+    layers:
+
+    * longest prefix first, so a lookup prefers the most specific mount
+      (``/rootfs2`` over ``/``);
+    * for an identical mountpoint declared twice, the *later* layer wins
+      (``scan_layers`` lets a later layer shadow an earlier one at the same
+      mountpoint), so equal prefixes are ordered later-declared first.
+    """
+    indexed: list[tuple[str, Path, int]] = []
+    for i, layer in enumerate(layers):
+        prefix = layer.mount.strip("/").strip()
+        indexed.append((prefix, Path(layer.path).resolve(), i))
+    indexed.sort(key=lambda m: (len(m[0]), m[2]), reverse=True)
+    return [(prefix, base) for prefix, base, _ in indexed]
+
+
+def _virtual_to_physical(
+    vpath: str, mounts: list[tuple[str, Path]]
+) -> Optional[Path]:
+    """Map an absolute virtual path to its backing physical path via mounts."""
+    rel = posixpath.normpath(vpath.lstrip("/"))
+    if rel == ".":
+        rel = ""
+    for prefix, base in mounts:  # longest prefix first
+        if prefix == "":
+            within = rel
+        elif rel == prefix:
+            within = ""
+        elif rel.startswith(prefix + "/"):
+            within = rel[len(prefix) + 1 :]
+        else:
+            continue
+        return base / within if within else base
+    return None
+
+
+def _physical_to_virtual(
+    phys: Path, mounts: list[tuple[str, Path]]
+) -> Optional[str]:
+    """Map a physical path back to its absolute virtual path via mounts.
+
+    Prefers the longest (most specific) physical base so a nested layer wins.
+    """
+    best: Optional[str] = None
+    best_len = -1
+    for prefix, base in mounts:
+        try:
+            within = phys.resolve().relative_to(base)
+        except ValueError:
+            continue
+        base_len = len(str(base))
+        if base_len <= best_len:
+            continue
+        best_len = base_len
+        parts = [p for p in (prefix, str(within)) if p and p != "."]
+        best = "/" + "/".join(parts) if parts else "/"
+    return best
+
+
+def _parse_composed_conf_file(
+    vpath_conf: str,
+    mounts: list[tuple[str, Path]],
+    paths: list[str],
+    seen: set[str],
+    visited_files: set[str],
+) -> None:
+    """Recursively parse an ld.so.conf-style file addressed by virtual path."""
+    phys = _virtual_to_physical(vpath_conf, mounts)
+    if phys is None:
+        return
+    phys = phys.resolve()
+    key = str(phys)
+    if key in visited_files:  # include cycle guard
+        return
+    visited_files.add(key)
+
+    try:
+        text = phys.read_text(errors="replace")
+    except OSError:
+        return
+
+    vdir = posixpath.dirname(vpath_conf)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        if line.startswith("include"):
+            parts = line.split(None, 1)
+            pattern = parts[1].strip() if len(parts) > 1 else ""
+            if not pattern:
+                continue
+            if os.path.isabs(pattern):
+                vpattern = pattern
+            else:
+                vpattern = posixpath.normpath(posixpath.join(vdir, pattern))
+            phys_pattern = _virtual_to_physical(vpattern, mounts)
+            if phys_pattern is None:
+                continue
+            for match in sorted(globmod.glob(str(phys_pattern))):
+                match_path = Path(match)
+                if not match_path.is_file():
+                    continue
+                vmatch = _physical_to_virtual(match_path, mounts)
+                if vmatch is not None:
+                    _parse_composed_conf_file(
+                        vmatch, mounts, paths, seen, visited_files
+                    )
+        else:
+            # A directory search path, in the composed (virtual) namespace.
+            if line not in seen:
+                seen.add(line)
+                paths.append(line)
+
+
 def resolve_dependencies(
     conn: sqlite3.Connection, firmware_id: int, rootfs: Path
 ) -> None:
@@ -114,9 +272,10 @@ def _resolve_needed(
         if dp not in existing:
             search_paths.append(dp)
 
-    # Get all unresolved dependencies.
+    # Get all unresolved dependencies, along with the consumer's own path and
+    # RPATH/RUNPATH so per-binary search directories can be honored.
     rows = conn.execute(
-        """SELECT d.binary_id, d.needed_name
+        """SELECT d.binary_id, d.needed_name, b.path AS binary_path, b.rpath
            FROM dependency d
            JOIN binary b ON d.binary_id = b.id
            WHERE b.firmware_id = ? AND d.resolved_id IS NULL""",
@@ -127,22 +286,55 @@ def _resolve_needed(
         binary_id = row["binary_id"]
         needed_name = row["needed_name"]
 
-        # 1. Try SONAME match.
-        lib = queries.find_binary_by_soname(conn, firmware_id, needed_name)
-        if lib is not None:
-            queries.update_dependency_resolved(
-                conn, binary_id, needed_name, lib.id
-            )
-            continue
+        # Resolution follows the dynamic linker's directory order so that a
+        # library actually on the search path wins over an arbitrary
+        # same-SONAME copy elsewhere in the tree:
+        #   1. DT_RPATH / DT_RUNPATH (with $ORIGIN expansion) — authoritative.
+        rpath_dirs = _expand_rpath(row["rpath"], row["binary_path"])
+        resolved = _find_lib_in_paths(conn, firmware_id, needed_name, rpath_dirs)
 
-        # 2. Try matching by filename in search paths.
-        resolved = _find_lib_in_paths(
-            conn, firmware_id, needed_name, search_paths
-        )
+        #   2. The global search paths (ld.so.conf + defaults), by filename.
+        if resolved is None:
+            resolved = _find_lib_in_paths(
+                conn, firmware_id, needed_name, search_paths
+            )
+
+        #   3. Last resort: a SONAME match anywhere in the indexed tree. This
+        #      still recovers vendor libraries in non-standard directories that
+        #      the loader itself would only find via rpath/cache.
+        if resolved is None:
+            lib = queries.find_binary_by_soname(conn, firmware_id, needed_name)
+            if lib is not None:
+                resolved = lib.id
+
         if resolved is not None:
             queries.update_dependency_resolved(
                 conn, binary_id, needed_name, resolved
             )
+
+
+def _expand_rpath(rpath: Optional[str], binary_path: str) -> list[str]:
+    """Expand a ``:``-joined RPATH/RUNPATH into composed-relative directories.
+
+    ``$ORIGIN`` (and ``${ORIGIN}``) expand to the directory of the consuming
+    binary. Leading slashes are stripped so the result matches the
+    rootfs-relative paths stored in the index.
+    """
+    if not rpath:
+        return []
+
+    origin = os.path.dirname(binary_path)
+    dirs: list[str] = []
+    for part in rpath.split(":"):
+        part = part.strip()
+        if not part:
+            continue
+        part = part.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+        part = part.lstrip("/")
+        if not part:
+            continue
+        dirs.append(os.path.normpath(part))
+    return dirs
 
 
 def _find_lib_in_paths(
@@ -151,10 +343,15 @@ def _find_lib_in_paths(
     lib_name: str,
     search_paths: list[str],
 ) -> Optional[int]:
-    """Try to locate a library by name in the given search paths."""
+    """Try to locate a library by name in the given search paths.
+
+    Indexed binary paths are relative to the rootfs (no leading slash), so
+    each search directory is normalised the same way before matching — an
+    ``/usr/lib`` entry from ld.so.conf is compared as ``usr/lib``.
+    """
     for sp in search_paths:
-        # Construct the expected path (e.g. /lib/libfoo.so.1).
-        candidate = sp.rstrip("/") + "/" + lib_name
+        rel_dir = sp.strip("/")
+        candidate = (rel_dir + "/" + lib_name) if rel_dir else lib_name
         binfo = queries.get_binary_by_path(conn, firmware_id, candidate)
         if binfo is not None:
             return binfo.id

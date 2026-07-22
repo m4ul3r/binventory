@@ -60,7 +60,7 @@ class FirmwareGraph:
         """Analyse the impact of a library being compromised or removed.
 
         Returns a dict with:
-        - library: the library path
+        - binary_path: the library path
         - affected_binaries: all binaries that transitively depend on it
         - affected_executables: subset that are ET_EXEC
         - total_affected: count of affected binaries
@@ -73,7 +73,7 @@ class FirmwareGraph:
             if self.g.nodes[p].get("elf_type") == "ET_EXEC"
         )
         return {
-            "library": library_path,
+            "binary_path": library_path,
             "affected_binaries": affected_list,
             "affected_executables": affected_executables,
             "total_affected": len(affected_list),

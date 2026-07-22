@@ -5,31 +5,41 @@ from __future__ import annotations
 import sys
 import sqlite3
 from pathlib import Path
+from typing import Optional
 
 from binventory.db.connection import create_database, transaction
 from binventory.db import queries
-from binventory.models import BinaryInfo, Dependency, LibSearchPath
+from binventory.models import BinaryInfo, Dependency, Layer, LibSearchPath
 
-from .scanner import scan_rootfs
+from .scanner import scan_layers
 from .elf_parser import parse_elf
-from .linker import parse_ld_so_conf, resolve_dependencies
+from .linker import parse_ld_so_conf_composed, resolve_dependencies
 
 
 def build_index(
-    rootfs: Path, output_dir: Path, name: str, force: bool = False
+    rootfs: Path,
+    output_dir: Path,
+    name: str,
+    force: bool = False,
+    layers: Optional[list[Layer]] = None,
 ) -> Path:
     """Run the full Phase 1 indexing pipeline.
 
     1. Create/open SQLite database at ``output_dir/binventory.db``.
     2. Insert firmware record.
-    3. Scan rootfs for ELF files.
+    3. Scan every partition layer for ELF files (composed namespace).
     4. Parse each ELF, insert binary + symbols + dependencies.
     5. Resolve symlink targets.
     6. Parse ``ld.so.conf``, resolve library dependencies.
     7. Resolve symbol imports to exports.
     8. Return path to database.
+
+    When *layers* is omitted the whole *rootfs* is treated as a single layer
+    mounted at ``/`` (single-partition case).
     """
     rootfs = rootfs.resolve()
+    if layers is None:
+        layers = [Layer(path=str(rootfs), mount="/")]
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / "binventory.db"
 
@@ -39,8 +49,11 @@ def build_index(
         firmware_id = _prepare_firmware(conn, name, rootfs, force)
 
         # --- Stage 1: Scan ---
-        _print_status("Scanning rootfs...")
-        scan_results = list(scan_rootfs(rootfs))
+        if len(layers) > 1:
+            _print_status(f"Scanning {len(layers)} composed layers...")
+        else:
+            _print_status("Scanning rootfs...")
+        scan_results = list(scan_layers(layers))
         _print_status(f"  Found {len(scan_results)} ELF files")
 
         # --- Stage 2: Parse ELF headers and insert ---
@@ -64,6 +77,7 @@ def build_index(
                     elf_type=elf_result.elf_type,
                     machine=elf_result.machine,
                     soname=elf_result.soname,
+                    source_path=sr.abs_path,
                     is_symlink=sr.is_symlink,
                     permissions=sr.permissions,
                     security=elf_result.security,
@@ -116,7 +130,11 @@ def build_index(
         # --- Stage 4: Parse ld.so.conf and insert search paths ---
         _print_status("Resolving dependencies...")
         with transaction(conn) as txn:
-            ld_paths = parse_ld_so_conf(rootfs)
+            # Parse ld.so.conf against the composed namespace: seed from the
+            # visible /etc/ld.so.conf and follow includes across mounts (an
+            # absolute include like `/rootfs2/etc/ld.so.conf.d/*.conf` must
+            # reach the mounted partition, not the root layer's own dir).
+            ld_paths = parse_ld_so_conf_composed(layers)
             for priority, path in enumerate(ld_paths):
                 queries.insert_lib_search_path(
                     txn,

@@ -42,6 +42,7 @@ class BinaryInfo:
     elf_type: str = ""  # ET_EXEC, ET_DYN, ET_REL
     machine: str = ""  # EM_AARCH64, etc.
     soname: Optional[str] = None
+    source_path: Optional[str] = None  # absolute on-disk path (composed layers)
     is_symlink: bool = False
     symlink_target_id: Optional[int] = None
     permissions: FilePermissions = field(default_factory=FilePermissions)
@@ -84,6 +85,19 @@ class LibSearchPath:
     path: str = ""
     priority: int = 0
     source: str = ""  # "ld.so.conf", "rpath", "default"
+
+
+@dataclass
+class Layer:
+    """A single filesystem layer in a composed rootfs.
+
+    ``path`` is the extracted partition directory on disk; ``mount`` is the
+    mountpoint within the composed firmware namespace (e.g. ``/`` or
+    ``/rootfs2``).
+    """
+
+    path: str = ""
+    mount: str = "/"
 
 
 @dataclass
