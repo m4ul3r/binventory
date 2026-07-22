@@ -76,6 +76,27 @@ def _is_valid_bndb(path: Path) -> bool:
         return False
 
 
+def _quarantine_bndbs(bndbs_path: Path) -> Optional[Path]:
+    """Move an existing bndbs/ tree aside so stale analysis can't be reused.
+
+    Renames ``bndbs/`` to a sibling ``bndbs.stale.<n>`` (smallest free ``n``)
+    so a re-init cannot let ``reconcile`` re-attach an unrelated old BNDB that
+    happens to sit at a reused binary path. An empty (or absent) tree needs no
+    quarantine. Returns the quarantine directory, or ``None`` if nothing moved.
+    """
+    if not bndbs_path.exists() or not any(bndbs_path.iterdir()):
+        return None
+
+    n = 0
+    while True:
+        dest = bndbs_path.with_name(bndbs_path.name + f".stale.{n}")
+        if not dest.exists():
+            break
+        n += 1
+    bndbs_path.rename(dest)
+    return dest
+
+
 def _resolve_binary_ref(conn, firmware_id: int, ref: str) -> str:
     """Resolve a user-supplied binary reference to an exact indexed path.
 
@@ -219,6 +240,15 @@ def init(rootfs_path, name, output, layer_specs, force):
             settings.db_path.with_name(settings.db_path.name + "-shm"),
         ):
             db_file.unlink(missing_ok=True)
+
+        # The old bndbs/ tree must not survive a re-init either. reconcile
+        # trusts '<path>.bndb' + SQLite magic, so re-initialising different
+        # firmware that reuses a binary path would otherwise silently re-attach
+        # an unrelated stale analysis. Quarantine (don't delete) the old tree so
+        # prior work is recoverable but can never be reconciled by accident.
+        quarantined = _quarantine_bndbs(settings.bndbs_path)
+        if quarantined is not None:
+            click.echo(f"  Quarantined stale BNDBs -> {quarantined}")
 
     settings.save()
 

@@ -13,7 +13,7 @@ from binventory.models import BinaryInfo, Dependency, Layer, LibSearchPath
 
 from .scanner import scan_layers
 from .elf_parser import parse_elf
-from .linker import parse_ld_so_conf, resolve_dependencies
+from .linker import parse_ld_so_conf_composed, resolve_dependencies
 
 
 def build_index(
@@ -130,13 +130,11 @@ def build_index(
         # --- Stage 4: Parse ld.so.conf and insert search paths ---
         _print_status("Resolving dependencies...")
         with transaction(conn) as txn:
-            # Merge ld.so.conf search paths from every layer (a partition may
-            # ship its own conf); root layer wins on ordering.
-            ld_paths: list[str] = []
-            for layer in layers:
-                for p in parse_ld_so_conf(Path(layer.path)):
-                    if p not in ld_paths:
-                        ld_paths.append(p)
+            # Parse ld.so.conf against the composed namespace: seed from the
+            # visible /etc/ld.so.conf and follow includes across mounts (an
+            # absolute include like `/rootfs2/etc/ld.so.conf.d/*.conf` must
+            # reach the mounted partition, not the root layer's own dir).
+            ld_paths = parse_ld_so_conf_composed(layers)
             for priority, path in enumerate(ld_paths):
                 queries.insert_lib_search_path(
                     txn,

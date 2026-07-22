@@ -298,16 +298,25 @@ def get_binary_by_path(
 def find_binaries_by_basename(
     conn: sqlite3.Connection, firmware_id: int, name: str
 ) -> list[BinaryInfo]:
-    """Find binaries whose path ends in ``name`` (basename or path suffix).
+    """Find binaries matching ``name`` by basename, then by path suffix.
 
-    Matches ``path = name``, ``path`` ending in ``/name`` (basename match),
-    or ``path`` ending in ``name`` (suffix match). Ordered by path so results
-    are stable. Used for the ``which`` command and not-found "did you mean"
-    hints when an exact-path lookup misses.
+    Resolution is tiered so an exact basename is never drowned out by a
+    broader suffix collision (``sh`` must resolve to ``bin/sh`` and not go
+    ambiguous just because ``bin/bash`` ends in ``sh``):
+
+    1. **Basename matches** — ``path == name`` or ``path`` ending in
+       ``/name``. If any exist, only these are returned.
+    2. **Path-suffix matches** — ``path`` ending in ``name`` — used only as a
+       fallback when there is no basename match at all.
+
+    Results are ordered by path so duplicate true basenames (e.g. ``bin/sh``
+    and ``usr/bin/sh``) yield deterministic ambiguity. Used for the ``which``
+    command and not-found "did you mean" hints when an exact-path lookup
+    misses.
 
     The ``LIKE`` prefilter escapes ``%``/``_`` so a name like ``app_1`` is not
     treated as a wildcard, and results are re-checked in Python with a
-    case-sensitive suffix comparison (SQLite ``LIKE`` is case-insensitive).
+    case-sensitive comparison (SQLite ``LIKE`` is case-insensitive).
     """
     esc = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = conn.execute(
@@ -317,13 +326,17 @@ def find_binaries_by_basename(
            ORDER BY path""",
         (firmware_id, name, f"%/{esc}", f"%{esc}"),
     ).fetchall()
-    return [
-        _row_to_binary(row)
+
+    basename_rows = [
+        row
         for row in rows
-        if row["path"] == name
-        or row["path"].endswith("/" + name)
-        or row["path"].endswith(name)
+        if row["path"] == name or row["path"].endswith("/" + name)
     ]
+    if basename_rows:
+        return [_row_to_binary(row) for row in basename_rows]
+
+    suffix_rows = [row for row in rows if row["path"].endswith(name)]
+    return [_row_to_binary(row) for row in suffix_rows]
 
 
 def get_binary_by_id(

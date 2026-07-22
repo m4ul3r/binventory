@@ -150,6 +150,53 @@ class TestInitForceReindex:
         assert s["firmware"] == "new"
 
 
+class TestForceQuarantinesStaleBndbs:
+    def test_reconcile_cannot_reuse_stale_bndb_after_force(
+        self, tmp_path: Path
+    ) -> None:
+        """A re-init with different content at the same path can't inherit an
+        unrelated old BNDB via reconcile (P6)."""
+        root = tmp_path / "r"
+        out = tmp_path / "proj"
+        runner = CliRunner()
+
+        # First firmware: a binary at bin/app, plus a "prior" BNDB for it.
+        _fake_elf(root / "bin" / "app")
+        assert runner.invoke(
+            main, ["init", "-n", "fw_a", "-o", str(out), str(root)]
+        ).exit_code == 0
+        assert runner.invoke(main, ["-p", str(out), "index"]).exit_code == 0
+        bndb = out / "bndbs" / "bin" / "app.bndb"
+        bndb.parent.mkdir(parents=True, exist_ok=True)
+        bndb.write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
+
+        # Confirm that stale BNDB WOULD reconcile before the re-init.
+        r = runner.invoke(main, ["-p", str(out), "reconcile"])
+        assert "Reconciled 1" in r.output
+
+        # Re-init DIFFERENT content at the SAME path, then re-index.
+        (root / "bin" / "app").write_bytes(
+            Path("/bin/ls").read_bytes()  # different bytes -> different sha256
+        )
+        r = runner.invoke(
+            main, ["init", "-n", "fw_b", "-o", str(out), str(root), "--force"]
+        )
+        assert r.exit_code == 0, r.output
+        assert "Quarantined stale BNDBs" in r.output
+        assert runner.invoke(main, ["-p", str(out), "index"]).exit_code == 0
+
+        # The stale BNDB must no longer be reconcilable.
+        r = runner.invoke(main, ["-p", str(out), "reconcile"])
+        assert r.exit_code == 0
+        assert "Reconciled 0" in r.output
+        s = json.loads(_run(runner, out, "status", "--json").output)
+        assert s["bn_analyzed"] == 0
+        # The prior tree was preserved (quarantined), not destroyed.
+        assert any(
+            p.name.startswith("bndbs.stale.") for p in out.iterdir()
+        )
+
+
 class TestMountValidation:
     def test_dotdot_mount_rejected(self, tmp_path: Path) -> None:
         root = tmp_path / "r"
